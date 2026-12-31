@@ -1,0 +1,185 @@
+//@version=6
+indicator("Aurum - Gold ICC Signals", overlay=true, max_bars_back=1000, max_labels_count=100, max_lines_count=300)
+
+balance  = input.float(1000, "Account balance ($)", minval=0)
+riskPct  = input.float(10, "Risk % per trade", minval=0.25, maxval=100, step=0.25)
+rr       = input.float(2.0, "Take profit (x stop distance)", minval=0.5, step=0.5)
+contract = input.float(100, "Ounces per 1 lot", minval=1)
+onlyStrong = input.bool(false, "Show only STRONG signals")
+
+if timeframe.period != "60"
+    runtime.error("Put this indicator on the 1H chart")
+
+// ---------- daily bias ----------
+f_daily() =>
+    ph = ta.pivothigh(high, 2, 2)
+    pl = ta.pivotlow(low, 2, 2)
+    var float h1 = na
+    var float h2 = na
+    var float l1 = na
+    var float l2 = na
+    if not na(ph)
+        h2 := h1
+        h1 := ph
+    if not na(pl)
+        l2 := l1
+        l1 := pl
+    bias = h1 > h2 and l1 > l2 ? "BULLISH" : h1 < h2 and l1 < l2 ? "BEARISH" : "SIDEWAYS"
+    bias[1]
+
+// ---------- structure: keeps making higher lows / lower highs ----------
+f_trend() =>
+    ph = ta.pivothigh(high, 2, 2)
+    pl = ta.pivotlow(low, 2, 2)
+    var float h1 = na
+    var float h2 = na
+    var float h3 = na
+    var float l1 = na
+    var float l2 = na
+    var float l3 = na
+    if not na(ph)
+        h3 := h2
+        h2 := h1
+        h1 := ph
+    if not na(pl)
+        l3 := l2
+        l2 := l1
+        l1 := pl
+    higherLows = l1 > l2 and l2 > l3
+    lowerHighs = h1 < h2 and h2 < h3
+    [higherLows, lowerHighs]
+
+// ---------- 4H indication and stop ----------
+f_4h() =>
+    ph = ta.pivothigh(high, 2, 2)
+    pl = ta.pivotlow(low, 2, 2)
+    low3 = ta.lowest(low, 3)
+    high3 = ta.highest(high, 3)
+    [hl, lh] = f_trend()
+    var float sh = na
+    var float sl = na
+    var int last = 0
+    var int side = 0
+    var float level = na
+    var float invalid = na
+    var int t = 0
+    var float stopLo = na
+    var float stopHi = na
+    stopLo := math.min(stopLo, low)
+    stopHi := math.max(stopHi, high)
+    // break of a swing confirmed before this candle
+    if not na(sh) and not na(sl)
+        if close > sh and close[1] <= sh
+            side := 1
+            level := sh
+            invalid := sl
+            t := time_close
+        if close < sl and close[1] >= sl
+            side := -1
+            level := sl
+            invalid := sh
+            t := time_close
+    if not na(ph) and (last != 1 or ph > sh)
+        sh := ph
+        last := 1
+        stopHi := high3
+    if not na(pl) and (last != -1 or pl < sl)
+        sl := pl
+        last := -1
+        stopLo := low3
+    [side[1], level[1], invalid[1], t[1], stopLo[1], stopHi[1], hl[1], lh[1]]
+
+bias = request.security(syminfo.tickerid, "D", f_daily(), lookahead=barmerge.lookahead_on)
+[side, level, invalid, indTime, stopLo, stopHi, hl4, lh4] = request.security(syminfo.tickerid, "240", f_4h(), lookahead=barmerge.lookahead_on)
+[hl1, lh1] = f_trend()
+
+// ---------- 1H pullback and continuation ----------
+ph = ta.pivothigh(high, 2, 2)
+pl = ta.pivotlow(low, 2, 2)
+avgVol = ta.sma(volume, 20)[1]
+vwap = ta.vwap(hlc3)
+rng = high - low
+heavy = volume >= 1.5 * avgVol and math.abs(close - open) <= 0.35 * rng
+absBuy = heavy and math.min(open, close) - low >= 0.4 * rng
+absSell = heavy and high - math.max(open, close) >= 0.4 * rng
+
+var int startBar = na
+var float pull = na
+var int pullBar = 0
+var bool mine = false
+var bool failed = false
+
+if side != 0 and indTime != nz(indTime[1])
+    startBar := bar_index
+    pull := na
+    mine := false
+    failed := false
+
+d = side
+if not na(startBar)
+    if d * ((d == 1 ? low : high) - invalid) < 0
+        failed := true
+    pv = d == 1 ? ph : pl
+    opp = d == 1 ? pl : ph
+    if bar_index - 4 >= startBar
+        if not na(pv) and (not mine or d * (pv - pull) > 0)
+            pull := pv
+            pullBar := bar_index - 2
+            mine := true
+        if not na(opp)
+            mine := false
+
+int sig = 0
+float corr = na
+bool absorbed = false
+if barstate.isconfirmed and not na(startBar) and not failed and not na(pull)
+    n = bar_index - startBar
+    fresh = d * (close - pull) > 0 and d * (close[1] - pull) <= 0
+    if fresh and n >= 5 and n <= 900
+        float best = na
+        int peak = 0
+        for k = startBar to pullBar - 1
+            v = d == 1 ? high[bar_index - k] : low[bar_index - k]
+            if na(best) or d * (v - best) > 0
+                best := v
+                peak := k
+        if d * (best - pull) > 0
+            sig := d
+            for k = peak to bar_index
+                v = d == 1 ? low[bar_index - k] : high[bar_index - k]
+                corr := na(corr) ? v : d == 1 ? math.min(corr, v) : math.max(corr, v)
+            for k = peak to bar_index
+                off = bar_index - k
+                near = math.abs((d == 1 ? low[off] : high[off]) - corr) <= 2
+                if near and (d == 1 ? absBuy[off] : absSell[off])
+                    absorbed := true
+
+low4 = ta.lowest(low, 4)
+high4 = ta.highest(high, 4)
+
+// ---------- signal output ----------
+var string lastSignal = "WAIT"
+if sig != 0
+    stop = sig == 1 ? math.min(stopLo, low4) - 1 : math.max(stopHi, high4) + 1
+    dist = math.abs(close - stop)
+    strong = sig == 1 ? (hl1 or hl4) : (lh1 or lh4)
+    if not na(stop) and sig * (close - stop) > 0 and (strong or not onlyStrong)
+        tp = close + sig * dist * rr
+        lots = math.floor(balance * riskPct / 100 / (dist * contract) * 100) / 100
+        clv = rng > 0 ? ((close - low) - (high - close)) / rng : 0.0
+        score = (volume >= 1.5 * avgVol ? 1 : 0) + (sig * clv > 0.2 ? 1 : 0) + (sig * (close - vwap) > 0 ? 1 : 0) + (absorbed ? 1 : 0)
+        name = sig == 1 ? "BUY" : "SELL"
+        lotText = lots >= 0.01 ? str.tostring(lots, "0.00") : "too small, skip trade"
+        msg = (strong ? "STRONG " : "") + name + " @ " + str.tostring(close, format.mintick) + "\nSL: " + str.tostring(stop, format.mintick) + "\nTP: " + str.tostring(tp, format.mintick) + "\nLots: " + lotText + "\nScore: " + str.tostring(score) + "/4"
+        label.new(bar_index, sig == 1 ? low : high, msg, style=sig == 1 ? label.style_label_up : label.style_label_down, color=sig == 1 ? color.green : color.red, textcolor=color.white)
+        line.new(bar_index, close, bar_index + 12, close, color=color.gray)
+        line.new(bar_index, stop, bar_index + 12, stop, color=color.red, width=2)
+        line.new(bar_index, tp, bar_index + 12, tp, color=color.green, width=2)
+        alert(msg, alert.freq_once_per_bar_close)
+        lastSignal := msg
+
+var table info = table.new(position.top_right, 1, 3, bgcolor=color.new(color.black, 20))
+if barstate.islast
+    table.cell(info, 0, 0, "Daily: " + bias, text_color=color.white)
+    table.cell(info, 0, 1, "4H: " + (side == 1 ? "BUY setup" : side == -1 ? "SELL setup" : "none"), text_color=color.white)
+    table.cell(info, 0, 2, "Last signal:\n" + lastSignal, text_color=color.white)
